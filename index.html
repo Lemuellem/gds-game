@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GDS: New Speed Balance</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #111;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            overflow: hidden;
+            font-family: 'Arial', sans-serif;
+        }
+        canvas {
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            display: block;
+        }
+    </style>
+</head>
+<body>
+
+<canvas id="gameCanvas" width="800" height="600"></canvas>
+
+<script>
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+
+// Синтезатор звуков Web Audio API
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+function playSound(type) {
+    if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+    }
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    if (type === 'death') {
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.3);
+        gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+        gain.gain.linearRampToValueAtTime(0.01, audioCtx.currentTime + 0.3);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.3);
+    } else if (type === 'respawn') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(200, audioCtx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(800, audioCtx.currentTime + 0.2);
+        gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
+        gain.gain.linearRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+        osc.start();
+        osc.stop(audioCtx.currentTime + 0.2);
+    }
+}
+
+// Игровые состояния
+const STATE_START = 0;
+const STATE_PLAYING = 1;
+let currentState = STATE_START;
+
+// Настройки уровней
+let currentLevel = 1;
+const MAX_LEVEL = 569;
+let bouncesThisLevel = 0;
+let targetBouncesForNextLevel = 6;
+let selectedDifficulty = "easy";
+
+// ОБНОВЛЕННЫЕ НАСТРОЙКИ СКОРОСТЕЙ
+const DIFFICULTY_SETTINGS = {
+    // Медленная скорость
+    easy: { baseSpeedX: 3, gravity: 0.25, jumpForce: -6.5, speedMultiplier: 0.008, bossBaseSpeed: 1.5 },
+    // Обычная скорость
+    hard: { baseSpeedX: 5.5, gravity: 0.4, jumpForce: -8.5, speedMultiplier: 0.015, bossBaseSpeed: 3.5 },
+    // Быстрая, но чуть помедленнее, чем была раньше
+    unreal: { baseSpeedX: 8.5, gravity: 0.52, jumpForce: -10.0, speedMultiplier: 0.022, bossBaseSpeed: 5.0 }
+};
+
+function generateTargetBounces() {
+    return Math.floor(Math.random() * (7 - 5 + 1)) + 5;
+}
+
+// Игрок (Восьмиугольник)
+const player = {
+    x: 100,
+    y: 300,
+    radius: 20,
+    speedX: 5,
+    speedY: 0,
+    gravity: 0.4,
+    jumpForce: -8.5,
+    reset: function() {
+        this.x = 100;
+        this.y = 200;
+        
+        const settings = DIFFICULTY_SETTINGS[selectedDifficulty];
+        let currentMultiplier = 1 + (currentLevel - 1) * settings.speedMultiplier;
+        
+        this.speedX = settings.baseSpeedX * currentMultiplier * (this.speedX < 0 ? -1 : 1);
+        this.speedY = 0;
+        this.gravity = settings.gravity;
+        this.jumpForce = settings.jumpForce;
+    },
+    update: function() {
+        this.x += this.speedX;
+        
+        if (this.x + this.radius > canvas.width) {
+            this.x = canvas.width - this.radius;
+            this.speedX *= -1;
+            handleBounce();
+        }
+        if (this.x - this.radius < 40) {
+            this.x = 40 + this.radius;
+            this.speedX *= -1;
+            handleBounce();
+        }
+
+        this.speedY += this.gravity;
+        this.y += this.speedY;
+
+        if (this.y - this.radius < 0) {
+            this.y = this.radius;
+            this.speedY = 0;
+        }
+    },
+    draw: function() {
+        ctx.fillStyle = "black";
+        ctx.beginPath();
+        for (let i = 0; i < 8; i++) {
+            let angle = (i * 45 + 22.5) * Math.PI / 180;
+            let ptX = this.x + this.radius * Math.cos(angle);
+            let ptY = this.y + this.radius * Math.sin(angle);
+            if (i === 0) ctx.moveTo(ptX, ptY);
+            else ctx.lineTo(ptX, ptY);
+        }
+        ctx.closePath();
+        ctx.fill();
+    }
+};
+
+// Препятствия
+const platformWidth = 40;
+const obstacles = [
+    { x: 40, y: 120, w: 30, h: 30, type: "static" },
+    { x: 40, y: 380, w: 30, h: 30, type: "static" },
+    { x: 220, y: 100, w: 50, h: 50, type: "boss", speedY: 3 },
+    { x: 500, y: 300, w: 50, h: 50, type: "boss", speedY: -3 }
+];
+
+const spikeHeight = 30;
+const spikeWidth = 25;
+
+function initObstacles() {
+    const settings = DIFFICULTY_SETTINGS[selectedDifficulty];
+    obstacles[2].speedY = settings.bossBaseSpeed;
+    obstacles[3].speedY = -settings.bossBaseSpeed;
+}
+
+function handleBounce() {
+    bouncesThisLevel++;
+    if (bouncesThisLevel >= targetBouncesForNextLevel) {
+        if (currentLevel < MAX_LEVEL) {
+            currentLevel++;
+            bouncesThisLevel = 0;
+            targetBouncesForNextLevel = generateTargetBounces(); // Новый случайный лимит (5-7)
+            
+            const settings = DIFFICULTY_SETTINGS[selectedDifficulty];
+            obstacles.forEach(obs => {
+                if(obs.type === "boss") {
+                    let dir = obs.speedY > 0 ? 1 : -1;
+                    obs.speedY = (settings.bossBaseSpeed * (1 + (currentLevel - 1) * settings.speedMultiplier)) * dir;
+                }
+            });
+            playSound('respawn');
+        }
+    }
+}
+
+function checkCollision(rect1, rect2) {
+    return rect1.x < rect2.x + rect2.w &&
+           rect1.x + rect1.w > rect2.x &&
+           rect1.y < rect2.y + rect2.h &&
+           rect1.y + rect1.h > rect2.y;
+}
+
+function playerDie() {
+    playSound('death');
+    player.reset();
+    bouncesThisLevel = 0;
+    setTimeout(() => {
+        playSound('respawn');
+    }, 300);
+}
+
+// Кнопки меню
+const buttons = {
+    easy:   { x: 300, y: 260, w: 200, h: 50, color: "#2ecc71", text: "EASY" },
+    hard:   { x: 300, y: 330, w: 200, h: 50, color: "#e67e22", text: "HARD" },
+    unreal: { x: 300, y: 400, w: 200, h: 50, color: "#e74c3c", text: "UNREAL" }
+};
+
+let hue = 0;
+
+window.addEventListener("mousedown", (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mouseX = e.clientX - rect.left;
+    const mouseY = e.clientY - rect.top;
+
+    if (currentState === STATE_START) {
+        for (let key in buttons) {
+            let btn = buttons[key];
+            if (mouseX >= btn.x && mouseX <= btn.x + btn.w &&
+                mouseY >= btn.y && mouseY <= btn.y + btn.h) {
+                
+                selectedDifficulty = key;
+                currentState = STATE_PLAYING;
+                currentLevel = 1;
+                bouncesThisLevel = 0;
+                targetBouncesForNextLevel = generateTargetBounces();
+                
+                initObstacles();
+                player.reset();
+                playSound('respawn');
+                break;
+            }
+        }
+    } else if (currentState === STATE_PLAYING) {
+        player.speedY = player.jumpForce;
+    }
+});
+
+window.addEventListener("keydown", (e) => {
+    if (currentState === STATE_PLAYING && (e.code === "Space" || e.code === "ArrowUp")) {
+        player.speedY = player.jumpForce;
+    }
+});
+
+function gameLoop() {
+    hue = (hue + 0.2) % 360;
+    ctx.fillStyle = `hsl(${hue}, 65%, 70%)`;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (currentState === STATE_START) {
+        ctx.fillStyle = "black";
+        ctx.font = "bold 80px Arial";
+        ctx.textAlign = "center";
+        ctx.fillText("GDS", canvas.width / 2, 180);
+
+        ctx.font = "bold 22px Arial";
+        for (let key in buttons) {
+            let btn = buttons[key];
+            ctx.fillStyle = "black";
+            ctx.beginPath();
+            ctx.roundRect(btn.x, btn.y, btn.w, btn.h, 8);
+            ctx.fill();
+
+            ctx.fillStyle = btn.color;
+            ctx.fillText(btn.text, btn.x + btn.w / 2, btn.y + 32);
+        }
+
+    } else if (currentState === STATE_PLAYING) {
+        player.update();
+
+        if (player.y + player.radius >= canvas.height - spikeHeight) {
+            playerDie();
+        }
+
+        ctx.fillStyle = "black";
+        ctx.fillRect(0, 0, platformWidth, canvas.height);
+
+        const playerRect = { x: player.x - player.radius, y: player.y - player.radius, w: player.radius * 2, h: player.radius * 2 };
+        
+        obstacles.forEach(obs => {
+            if (obs.type === "boss") {
+                obs.y += obs.speedY;
+                if (obs.y <= 0 || obs.y + obs.h >= canvas.height - spikeHeight) {
+                    obs.speedY *= -1;
+                }
+            }
+
+            ctx.fillStyle = "black";
+            ctx.fillRect(obs.x, obs.y, obs.w, obs.h);
+
+            if (checkCollision(playerRect, obs)) {
+                playerDie();
+            }
+        });
+
+        ctx.fillStyle = "black";
+        for (let x = 0; x < canvas.width; x += spikeWidth) {
+            ctx.beginPath();
+            ctx.moveTo(x, canvas.height);
+            ctx.lineTo(x + spikeWidth / 2, canvas.height - spikeHeight);
+            ctx.lineTo(x + spikeWidth, canvas.height);
+            ctx.closePath();
+            ctx.fill();
+        }
+
+        player.draw();
+
+        ctx.fillStyle = "black";
+        ctx.font = "bold 22px Arial";
+        ctx.textAlign = "left";
+        ctx.fillText(`LEVEL: ${currentLevel} / ${MAX_LEVEL}`, 60, 40);
+        ctx.fillText(`BOUNCES: ${bouncesThisLevel} / ${targetBouncesForNextLevel}`, 60, 70);
+        
+        ctx.textAlign = "right";
+        ctx.fillStyle = buttons[selectedDifficulty].color;
+        ctx.fillText(selectedDifficulty.toUpperCase(), canvas.width - 30, 40);
+    }
+
+    requestAnimationFrame(gameLoop);
+}
+
+gameLoop();
+</script>
+
+</body>
+</html>
